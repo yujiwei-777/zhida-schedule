@@ -1,7 +1,8 @@
 name: Update public classroom timetable
 on:
   schedule:
-    - cron: '7,22,37,52 * * * *'
+    # 06:07 China Standard Time, before the first class.
+    - cron: '7 22 * * *'
   workflow_dispatch:
 permissions:
   contents: write
@@ -20,8 +21,7 @@ jobs:
           SCHEDULE_KEY: ${{ secrets.SCHEDULE_KEY }}
         run: |
           node --input-type=module <<'NODE'
-          import {createCipheriv, createDecipheriv, randomBytes} from 'node:crypto';
-          import {execFileSync} from 'node:child_process';
+          import {createCipheriv, randomBytes} from 'node:crypto';
           import {writeFileSync} from 'node:fs';
           import {setTimeout as pause} from 'node:timers/promises';
           const key = Buffer.from(process.env.SCHEDULE_KEY, 'base64url');
@@ -64,14 +64,6 @@ jobs:
             dates[date] = {updatedAt:now, periods, courses:{}};
             console.log(date, directory.length, 'classrooms, 13 periods');
           }
-          // Reuse only verified names. A changed occupancy immediately invalidates old details.
-          let previous = {};
-          try {
-            const bytes = execFileSync('git',['show','HEAD:schedule.bin'],{stdio:['ignore','pipe','ignore']});
-            const cipher = createDecipheriv('aes-256-gcm',key,bytes.subarray(0,12));
-            cipher.setAuthTag(bytes.subarray(-16));
-            previous = JSON.parse(Buffer.concat([cipher.update(bytes.subarray(12,-16)),cipher.final()])).dates;
-          } catch { console.log('No previous snapshot available'); }
           function matches(day, courses) {
             return courses?.length && Object.entries(day.periods).every(([n,used])=>
               used.includes(courses[0].code) === courses.some(row=>row.start<=n && row.end>=n));
@@ -92,16 +84,10 @@ jobs:
             return courses;
           }
           const seen = new Set();
-          const cycle = Math.floor(now/900000) % 12;
           for (const [date,day] of Object.entries(dates)) {
             const codes = [...new Set(Object.values(day.periods).flat())].sort();
-            for (const [i,code] of codes.entries()) {
+            for (const code of codes) {
               if (seen.has(date+code)) continue;
-              const cached = previous[date]?.courses?.[code];
-              if (matches(day,cached) && i%12!==cycle) {
-                day.courses[code]=cached;
-                continue;
-              }
               try {
                 const week = await school('detail',{code,date});
                 for (const d of week.weekdays) {
