@@ -1,0 +1,132 @@
+name: Update public classroom timetable
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+  pages: write
+concurrency:
+  group: classroom-schedule
+  cancel-in-progress: false
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and verify public occupancy and course names
+        env:
+          SCHEDULE_KEY: ${{ secrets.SCHEDULE_KEY }}
+        run: |
+          node --input-type=module <<'NODE'
+          import {createCipheriv, createDecipheriv, randomBytes} from 'node:crypto';
+          import {execFileSync} from 'node:child_process';
+          import {writeFileSync} from 'node:fs';
+          import {setTimeout as pause} from 'node:timers/promises';
+          const key = Buffer.from(process.env.SCHEDULE_KEY, 'base64url');
+          if (key.length !== 32) throw Error('Missing schedule key');
+          const building = '卓越教学楼';
+          const campus = '古镇口校区';
+          const base = 'https://app.upc.edu.cn/freeclass/wap/default/';
+          const now = Date.now();
+          const dateOf = offset => new Date(now + 28800000 + offset * 86400000).toISOString().slice(0,10);
+          const dates = {};
+          let directory;
+          async function school(endpoint, fields) {
+            const response = await fetch(base + endpoint, {
+              method:'POST', body:new URLSearchParams(fields), signal:AbortSignal.timeout(12000),
+              headers:{Referer:base + 'all','X-Requested-With':'XMLHttpRequest'}
+            });
+            if (!response.ok) throw Error('School returned HTTP ' + response.status);
+            const payload = await response.json();
+            if (payload.e !== 0) throw Error('School query failed');
+            return payload.d;
+          }
+          for (const date of [dateOf(0),dateOf(1)]) {
+            const periods = {};
+            for (let n = 1; n <= 13; n++) {
+              const result = await school('search-all', {xq:campus,lh:building,date,'jc[]':n});
+              const rooms = result.all?.[building];
+              const available = result.js?.[building];
+              if (!Array.isArray(rooms) || !Array.isArray(available)) throw Error('Incomplete occupancy');
+              const entries = rooms.filter(r=>r.xqm===campus && r.jxlm===building && /^ZY-[AB]\d{3}[A-Z]?$/.test(r.code))
+                .map(r=>({code:r.code,name:String(r.name||r.code),seats:Number(r.num)>0?Number(r.num):null}))
+                .sort((a,b)=>a.code.localeCompare(b.code));
+              const codes = new Set(entries.map(r=>r.code));
+              directory ||= entries;
+              if (codes.size < 150 || codes.size !== entries.length || JSON.stringify(directory)!==JSON.stringify(entries)) throw Error('Directory changed or incomplete');
+              const free = new Set(available.map(r=>r.code));
+              for (const code of free) if (!codes.has(code)) throw Error('Unrecognized classroom');
+              periods[n] = [...codes].filter(code=>!free.has(code));
+              await pause(150);
+            }
+            dates[date] = {updatedAt:now, periods, courses:{}};
+            console.log(date, directory.length, 'classrooms, 13 periods');
+          }
+          // Reuse only verified names. A changed occupancy immediately invalidates old details.
+          let previous = {};
+          try {
+            const bytes = execFileSync('git',['show','HEAD:schedule.bin'],{stdio:['ignore','pipe','ignore']});
+            const cipher = createDecipheriv('aes-256-gcm',key,bytes.subarray(0,12));
+            cipher.setAuthTag(bytes.subarray(-16));
+            previous = JSON.parse(Buffer.concat([cipher.update(bytes.subarray(12,-16)),cipher.final()])).dates;
+          } catch { console.log('No previous snapshot available'); }
+          function matches(day, courses) {
+            return courses?.length && Object.entries(day.periods).every(([n,used])=>
+              used.includes(courses[0].code) === courses.some(row=>row.start<=n && row.end>=n));
+          }
+          function readDay(data, code, date) {
+            const column = data.weekdays.indexOf(date) + 1;
+            const values = data.kclist[column];
+            const courses = [];
+            for (let n=1; n<=13; n++) {
+              const cell = values['c_'+n];
+              if (Array.isArray(cell) && !cell.length) continue;
+              const numbers = cell.lessArr?.map(Number);
+              if (!cell.name || !numbers?.length || numbers.some((v,i)=>v!==n+i || v>13)) return [];
+              const end = numbers.at(-1);
+              courses.push({code,start:n,end,name:String(cell.name),label:`第 ${n===end?n:n+'–'+end} 节`});
+              n=end;
+            }
+            return courses;
+          }
+          const seen = new Set();
+          const cycle = Math.floor(now/900000) % 12;
+          for (const [date,day] of Object.entries(dates)) {
+            const codes = [...new Set(Object.values(day.periods).flat())].sort();
+            for (const [i,code] of codes.entries()) {
+              if (seen.has(date+code)) continue;
+              const cached = previous[date]?.courses?.[code];
+              if (matches(day,cached) && i%12!==cycle) {
+                day.courses[code]=cached;
+                continue;
+              }
+              try {
+                const week = await school('detail',{code,date});
+                for (const d of week.weekdays) {
+                  if (!dates[d] || !Object.values(dates[d].periods).some(used=>used.includes(code))) continue;
+                  const courses = readDay(week,code,d);
+                  seen.add(d+code);
+                  if (matches(dates[d],courses)) dates[d].courses[code]=courses;
+                }
+              } catch { console.log('Course names unavailable, keeping occupancy only'); break; }
+              await pause(200);
+            }
+            console.log(date, Object.keys(day.courses).length, 'matched course lists');
+          }
+          const iv = randomBytes(12);
+          const cipher = createCipheriv('aes-256-gcm',key,iv);
+          const data = cipher.update(JSON.stringify({directory,dates}));
+          writeFileSync('schedule.bin',Buffer.concat([iv,data,cipher.final(),cipher.getAuthTag()]));
+          NODE
+      - name: Publish encrypted snapshot only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- schedule.bin
+          git commit -m 'Refresh encrypted classroom timetable'
+          git push origin HEAD:main
+          gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" --silent
