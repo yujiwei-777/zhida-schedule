@@ -13,7 +13,7 @@ concurrency:
 jobs:
   collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
       - name: Fetch and verify public occupancy and course names
@@ -23,7 +23,12 @@ jobs:
           node --input-type=module <<'NODE'
           import {createCipheriv, randomBytes} from 'node:crypto';
           import {writeFileSync} from 'node:fs';
+          import {setDefaultResultOrder} from 'node:dns';
+          import {setDefaultAutoSelectFamilyAttemptTimeout} from 'node:net';
           import {setTimeout as pause} from 'node:timers/promises';
+          // Give the school IPv4 endpoint time to connect before trying IPv6.
+          setDefaultResultOrder('ipv4first');
+          setDefaultAutoSelectFamilyAttemptTimeout(8000);
           const key = Buffer.from(process.env.SCHEDULE_KEY, 'base64url');
           if (key.length !== 32) throw Error('Missing schedule key');
           const building = '卓越教学楼';
@@ -34,14 +39,24 @@ jobs:
           const dates = {};
           let directory;
           async function school(endpoint, fields) {
-            const response = await fetch(base + endpoint, {
-              method:'POST', body:new URLSearchParams(fields), signal:AbortSignal.timeout(12000),
-              headers:{Referer:base + 'all','X-Requested-With':'XMLHttpRequest'}
-            });
-            if (!response.ok) throw Error('School returned HTTP ' + response.status);
-            const payload = await response.json();
-            if (payload.e !== 0) throw Error('School query failed');
-            return payload.d;
+            const attempts = endpoint === 'search-all' ? 3 : 2;
+            for (let attempt=1; attempt<=attempts; attempt++) {
+              let response;
+              try {
+                response = await fetch(base + endpoint, {
+                  method:'POST', body:new URLSearchParams(fields), signal:AbortSignal.timeout(15000),
+                  headers:{Referer:base + 'all','X-Requested-With':'XMLHttpRequest'}
+                });
+                if (!response.ok) throw Error('School returned HTTP ' + response.status);
+                const payload = await response.json();
+                if (payload.e !== 0) throw Error('School query failed');
+                return payload.d;
+              } catch (error) {
+                if (attempt===attempts || (response && response.status<500)) throw error;
+                console.log(endpoint, 'retry after', error.cause?.code || error.message);
+                await pause(2000 * attempt);
+              }
+            }
           }
           for (const date of [dateOf(0),dateOf(1)]) {
             const periods = {};
