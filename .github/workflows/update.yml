@@ -47,7 +47,7 @@ jobs:
                   method:'POST', body:new URLSearchParams(fields), signal:AbortSignal.timeout(15000),
                   headers:{Referer:base + 'all','X-Requested-With':'XMLHttpRequest'}
                 });
-                if (!response.ok) throw Error('School returned HTTP ' + response.status);
+                if (!response.ok) throw Object.assign(Error('School returned HTTP ' + response.status), {status:response.status});
                 const payload = await response.json();
                 if (payload.e !== 0) throw Error('School query failed');
                 return payload.d;
@@ -85,13 +85,17 @@ jobs:
           }
           function readDay(data, code, date) {
             const column = data.weekdays.indexOf(date) + 1;
-            const values = data.kclist[column];
+            const values = data.kclist?.[column];
+            if (!column || !values) return [];
             const courses = [];
             for (let n=1; n<=13; n++) {
               const cell = values['c_'+n];
               if (Array.isArray(cell) && !cell.length) continue;
-              const numbers = cell.lessArr?.map(Number);
-              if (!cell.name || !numbers?.length || numbers.some((v,i)=>v!==n+i || v>13)) return [];
+              // Merged classes can arrive as a numeric-keyed object with gaps in its keys.
+              const lessons = cell?.lessArr;
+              if (!cell?.name || !lessons || typeof lessons !== 'object' || Object.keys(lessons).some(k=>!/^\d+$/.test(k))) return [];
+              const numbers = Object.values(lessons).map(Number);
+              if (!numbers.length || numbers.some((v,i)=>v!==n+i || v>13)) return [];
               const end = numbers.at(-1);
               courses.push({code,start:n,end,name:String(cell.name),label:`第 ${n===end?n:n+'–'+end} 节`});
               n=end;
@@ -99,9 +103,11 @@ jobs:
             return courses;
           }
           const seen = new Set();
+          let failedDetails = 0;
           for (const [date,day] of Object.entries(dates)) {
             const codes = [...new Set(Object.values(day.periods).flat())].sort();
             for (const code of codes) {
+              if (failedDetails >= 3) break;
               if (seen.has(date+code)) continue;
               try {
                 const week = await school('detail',{code,date});
@@ -111,7 +117,11 @@ jobs:
                   seen.add(d+code);
                   if (matches(dates[d],courses)) dates[d].courses[code]=courses;
                 }
-              } catch { console.log('Course names unavailable, keeping occupancy only'); break; }
+                failedDetails = 0;
+              } catch (error) {
+                failedDetails = error.status === 429 ? 3 : failedDetails + 1;
+                console.log(date, code, 'using verified occupancy only');
+              }
               await pause(200);
             }
             console.log(date, Object.keys(day.courses).length, 'matched course lists');
