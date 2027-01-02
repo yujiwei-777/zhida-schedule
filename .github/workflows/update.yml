@@ -3,6 +3,8 @@ on:
   schedule:
     # 06:07 China Standard Time, before the first class.
     - cron: '7 22 * * *'
+    # Check for a missed or delayed run before classes. Reuse a verified daily snapshot.
+    - cron: '17 23 * * *'
   workflow_dispatch:
 permissions:
   contents: write
@@ -16,7 +18,36 @@ jobs:
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
+      - name: Check daily snapshot and collection delay
+        id: check
+        env:
+          SCHEDULE_KEY: ${{ secrets.SCHEDULE_KEY }}
+        run: |
+          node --input-type=module <<'NODE'
+          import {createDecipheriv} from 'node:crypto';
+          import {appendFileSync,readFileSync} from 'node:fs';
+          const now=Date.now();
+          const day=n=>new Date(now+28800000+n*86400000).toISOString().slice(0,10);
+          const due=Date.parse(day(0)+'T06:07:00+08:00');
+          let valid=false;
+          try {
+            const data=readFileSync('schedule.bin');
+            const reader=createDecipheriv('aes-256-gcm',Buffer.from(process.env.SCHEDULE_KEY,'base64url'),data.subarray(0,12));
+            reader.setAuthTag(data.subarray(-16));
+            const snapshot=JSON.parse(Buffer.concat([reader.update(data.subarray(12,-16)),reader.final()]));
+            valid=snapshot.directory.length>=150 && [0,1].every(i=>{
+              const entry=snapshot.dates[day(i)];
+              return entry?.updatedAt>=due && entry.updatedAt<=now &&
+                Array.from({length:13},(_,n)=>entry.periods[n+1]).every(Array.isArray);
+            });
+          } catch { console.log('No valid daily timetable available.'); }
+          const refresh=!valid || process.env.GITHUB_EVENT_NAME==='workflow_dispatch';
+          if (!valid && now-due>1800000) console.log('::warning title=课表延迟::早间快照尚未完成，正在补采今明两天课表。');
+          appendFileSync(process.env.GITHUB_OUTPUT,'refresh='+refresh+'\n');
+          appendFileSync(process.env.GITHUB_STEP_SUMMARY,day(0)+(refresh ? ' · 核对学校课表' : ' · 当天快照已验证，跳过重复采集')+'\n');
+          NODE
       - name: Fetch and verify public occupancy and course names
+        if: steps.check.outputs.refresh == 'true'
         env:
           SCHEDULE_KEY: ${{ secrets.SCHEDULE_KEY }}
         run: |
@@ -52,7 +83,7 @@ jobs:
                 if (payload.e !== 0) throw Error('School query failed');
                 return payload.d;
               } catch (error) {
-                if (attempt===attempts || (response && response.status<500)) throw error;
+                if (attempt===attempts || (response && response.status>=400 && response.status<500)) throw error;
                 console.log(endpoint, 'retry after', error.cause?.code || error.message);
                 await pause(2000 * attempt);
               }
@@ -132,6 +163,7 @@ jobs:
           writeFileSync('schedule.bin',Buffer.concat([iv,data,cipher.final(),cipher.getAuthTag()]));
           NODE
       - name: Publish encrypted snapshot only
+        if: steps.check.outputs.refresh == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -141,3 +173,20 @@ jobs:
           git commit -m 'Refresh encrypted classroom timetable'
           git push origin HEAD:main
           gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" --silent
+      - name: Verify the published snapshot without another school query
+        if: steps.check.outputs.refresh == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl --fail --silent --show-error --max-time 25 --retry 2 \
+            "https://yujiwei-777.github.io/zhida-schedule/schedule.bin?v=$GITHUB_RUN_ID" \
+            --output "$RUNNER_TEMP/published-schedule.bin"
+          if ! cmp -s schedule.bin "$RUNNER_TEMP/published-schedule.bin"; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" --silent
+            echo '仓库课表已通过校验，已重新请求发布至 Pages。' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Report collection or publication failure
+        if: failure()
+        run: |
+          echo '::error title=课表更新未完成::请检查校方接口、目录校验和 Pages 发布状态，在操作记录中重试。'
+          echo '课表更新未完成。请在失败步骤中核对日期、校方返回状态或发布结果。' >> "$GITHUB_STEP_SUMMARY"
